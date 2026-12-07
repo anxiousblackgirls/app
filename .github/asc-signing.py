@@ -1,9 +1,12 @@
 # Copyright (c) 2026 Anxious Black Girls, LLC. All rights reserved. See LICENSE.
 # Sets up App Store signing on the GitHub Mac using the App Store Connect API key.
-# 1. Makes a new private key and asks Apple for an Apple Distribution certificate.
-#    If the team is at Apple's certificate limit, it revokes the oldest one this
-#    process can replace (App Store and TestFlight builds already sent stay valid).
-# 2. Makes a fresh App Store provisioning profile for com.anxiousblackgirls.app.
+# 1. Uses ONE Apple Distribution certificate for every build. Its private key is worked out
+#    the same way each time from the App Store Connect key (a secret we already have), so
+#    no extra secret is needed and builds stop creating and revoking certificates.
+#    A new certificate is made only the first time, or when the current one is about to
+#    expire. Only then, if the team is at Apple's limit, the oldest one is revoked.
+# 2. Reuses the App Store provisioning profile for com.anxiousblackgirls.app while it is
+#    valid and holds that certificate; otherwise makes a new one.
 # 3. Does the same for the home screen widget (com.anxiousblackgirls.app.widget), registering it if needed.
 # 4. Writes signing.p12, both profiles, and their UUIDs for the next build steps.
 # Needs: KEY_ID, ISSUER, RUNNER_TEMP, and $RUNNER_TEMP/AuthKey.p8.
@@ -48,39 +51,68 @@ def fail(msg):
     raise SystemExit(1)
 
 
-# 1. Certificate
-pkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-csr = (x509.CertificateSigningRequestBuilder()
-       .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "ABG GitHub builds"),
-                                x509.NameAttribute(NameOID.COUNTRY_NAME, "US")]))
-       .sign(pkey, hashes.SHA256()))
-csr_pem = csr.public_bytes(serialization.Encoding.PEM).decode()
-create = {"data": {"type": "certificates", "attributes": {"certificateType": "DISTRIBUTION", "csrContent": csr_pem}}}
+# 1. Certificate: the same private key every build, so the same certificate can be reused.
+import datetime, hashlib, hmac
+from Crypto.PublicKey import RSA
 
-status, res = api("POST", "/v1/certificates", create)
-if status == 409:
-    st, lst = api("GET", "/v1/certificates?filter[certificateType]=DISTRIBUTION,IOS_DISTRIBUTION&limit=50")
-    certs = sorted(lst.get("data", []), key=lambda c: c["attributes"].get("expirationDate") or "")
-    if not certs:
-        fail("Apple refused a new certificate: " + json.dumps(res)[:400])
-    for old in certs:
-        print("::notice::Certificate limit reached; revoking the oldest distribution certificate (%s, expires %s)." % (old["id"], old["attributes"].get("expirationDate")))
+
+class _Stream:  # deterministic random bytes from a secret seed (HMAC-SHA256 counter mode)
+    def __init__(self, seed):
+        self.seed, self.n, self.buf = seed, 0, b""
+
+    def __call__(self, k):
+        while len(self.buf) < k:
+            self.n += 1
+            self.buf += hmac.new(self.seed, self.n.to_bytes(8, "big"), hashlib.sha256).digest()
+        out, self.buf = self.buf[:k], self.buf[k:]
+        return out
+
+
+seed = hmac.new(key.strip().encode(), b"abg-apple-distribution-v1", hashlib.sha256).digest()
+pkey = serialization.load_pem_private_key(RSA.generate(2048, randfunc=_Stream(seed)).export_key("PEM"), password=None)
+my_n = pkey.public_key().public_numbers().n
+soon = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
+
+st, lst = api("GET", "/v1/certificates?filter[certificateType]=DISTRIBUTION,IOS_DISTRIBUTION&limit=50")
+cert_id = cert = None
+for c in lst.get("data", []):
+    a = c["attributes"]
+    try:
+        x = x509.load_der_x509_certificate(base64.b64decode(a.get("certificateContent") or ""))
+    except Exception:
+        continue
+    if x.public_key().public_numbers().n == my_n and (a.get("expirationDate") or "") > soon:
+        cert_id, cert = c["id"], x
+        print("::notice::Reusing Apple Distribution certificate %s (expires %s)." % (cert_id, a.get("expirationDate")))
+        break
+
+if cert_id is None:
+    csr = (x509.CertificateSigningRequestBuilder()
+           .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "ABG GitHub builds"),
+                                    x509.NameAttribute(NameOID.COUNTRY_NAME, "US")]))
+           .sign(pkey, hashes.SHA256()))
+    create = {"data": {"type": "certificates", "attributes": {"certificateType": "DISTRIBUTION",
+              "csrContent": csr.public_bytes(serialization.Encoding.PEM).decode()}}}
+    status, res = api("POST", "/v1/certificates", create)
+    if status == 409:
+        certs = sorted(lst.get("data", []), key=lambda c: c["attributes"].get("expirationDate") or "")
+        if not certs:
+            fail("Apple refused a new certificate: " + json.dumps(res)[:400])
+        old = certs[0]
+        print("::notice::Certificate limit reached; revoking the oldest distribution certificate once (%s, expires %s)." % (old["id"], old["attributes"].get("expirationDate")))
         dst, dres = api("DELETE", "/v1/certificates/" + old["id"])
         if dst not in (200, 204):
-            print("::warning::Could not revoke %s (HTTP %s): %s" % (old["id"], dst, json.dumps(dres)[:200]))
-            continue
-        # Apple can take a moment to free the slot after a revoke.
-        for wait in (0, 10, 20, 30, 45):
+            fail("Could not revoke %s (HTTP %s): %s" % (old["id"], dst, json.dumps(dres)[:200]))
+        for wait in (0, 10, 20, 30, 45):  # Apple can take a moment to free the slot
             time.sleep(wait)
             status, res = api("POST", "/v1/certificates", create)
             if status != 409:
                 break
-        if status != 409:
-            break
-if status not in (200, 201):
-    fail("Apple refused a new certificate (HTTP %s): %s" % (status, json.dumps(res)[:400]))
-cert_id = res["data"]["id"]
-cert = x509.load_der_x509_certificate(base64.b64decode(res["data"]["attributes"]["certificateContent"]))
+    if status not in (200, 201):
+        fail("Apple refused a new certificate (HTTP %s): %s" % (status, json.dumps(res)[:400]))
+    cert_id = res["data"]["id"]
+    cert = x509.load_der_x509_certificate(base64.b64decode(res["data"]["attributes"]["certificateContent"]))
+    print("::notice::Created Apple Distribution certificate %s. Later builds will reuse it." % cert_id)
 open(os.path.join(TMP, "signing.p12"), "wb").write(pkcs12.serialize_key_and_certificates(
     b"abg", pkey, cert, None,
     serialization.PrivateFormat.PKCS12.encryption_builder().kdf_rounds(50000)
@@ -105,17 +137,28 @@ def bundle_id_for(identifier, name, create):
 
 def make_profile(bundle_ref, name, filename):
     st, profs = api("GET", "/v1/profiles?filter[name]=" + urllib.request.quote(name) + "&limit=50")
+    keep = None
     for p in profs.get("data", []):
+        a = p["attributes"]
+        if keep is None and a.get("profileState") == "ACTIVE" and (a.get("expirationDate") or "") > soon:
+            cst, cs = api("GET", "/v1/profiles/%s/certificates?limit=50" % p["id"])
+            if any(c["id"] == cert_id for c in cs.get("data", [])):
+                keep = p
+                continue
         api("DELETE", "/v1/profiles/" + p["id"])
-    st, res = api("POST", "/v1/profiles", {"data": {
-        "type": "profiles",
-        "attributes": {"name": name, "profileType": "IOS_APP_STORE"},
-        "relationships": {
-            "bundleId": {"data": {"type": "bundleIds", "id": bundle_ref}},
-            "certificates": {"data": [{"type": "certificates", "id": cert_id}]}}}})
-    if st not in (200, 201):
-        fail("Apple refused the provisioning profile %s (HTTP %s): %s" % (name, st, json.dumps(res)[:400]))
-    attrs = res["data"]["attributes"]
+    if keep is not None:
+        attrs = keep["attributes"]
+        print("::notice::Reusing provisioning profile %s." % name)
+    else:
+        st, res = api("POST", "/v1/profiles", {"data": {
+            "type": "profiles",
+            "attributes": {"name": name, "profileType": "IOS_APP_STORE"},
+            "relationships": {
+                "bundleId": {"data": {"type": "bundleIds", "id": bundle_ref}},
+                "certificates": {"data": [{"type": "certificates", "id": cert_id}]}}}})
+        if st not in (200, 201):
+            fail("Apple refused the provisioning profile %s (HTTP %s): %s" % (name, st, json.dumps(res)[:400]))
+        attrs = res["data"]["attributes"]
     open(os.path.join(TMP, filename), "wb").write(base64.b64decode(attrs["profileContent"]))
     return attrs["uuid"]
 

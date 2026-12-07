@@ -75,7 +75,7 @@ jobs:
           KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ISSUER: ${{ secrets.ASC_ISSUER_ID }}
         run: |
-          pip3 install --quiet --break-system-packages pyjwt cryptography 2>/dev/null || pip3 install --quiet pyjwt cryptography
+          pip3 install --quiet --break-system-packages pyjwt cryptography pycryptodome 2>/dev/null || pip3 install --quiet pyjwt cryptography pycryptodome
           python3 - <<'PY'
           import os, time, json, urllib.request, jwt
           key = open(os.environ["RUNNER_TEMP"] + "/AuthKey.p8").read()
