@@ -160,7 +160,7 @@ jobs:
           cp "$RUNNER_TEMP/AuthKey.p8" "$HOME/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8"
           IPA=$(ls "$RUNNER_TEMP"/export/*.ipa | head -1)
           xcrun altool --upload-app -f "$IPA" -t ios --apiKey "$KEY_ID" --apiIssuer "$ISSUER" 2>&1 | tee "$RUNNER_TEMP/upload.log" > /dev/null || report "Upload" "$RUNNER_TEMP/upload.log"
-          if grep -qiE "error|failed" "$RUNNER_TEMP/upload.log" && ! grep -qi "No errors uploading" "$RUNNER_TEMP/upload.log"; then report "Upload" "$RUNNER_TEMP/upload.log"; fi
+          if grep -qiE "error|failed" "$RUNNER_TEMP/upload.log" && ! grep -qiE "No errors uploading|UPLOAD SUCCEEDED" "$RUNNER_TEMP/upload.log"; then report "Upload" "$RUNNER_TEMP/upload.log"; fi
           echo "::notice::Build ${{ github.run_number }} uploaded. It appears in TestFlight after Apple finishes processing (usually 10 to 30 minutes)."
 
       - name: Remove upload key
