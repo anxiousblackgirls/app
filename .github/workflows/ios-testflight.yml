@@ -143,7 +143,7 @@ jobs:
           set -o pipefail
           report() {
             echo "::error::$1 failed. Errors:"
-            grep -E "error:|error |Error Domain|No profiles|No signing|certificate|provisioning profile|requires a development team|ITMS-|Failed|ERROR" "$2" | grep -v "^\s*$" | sort -u | head -20 | while IFS= read -r line; do echo "::error::${line:0:400}"; done
+            { grep -E "error:|error |Error Domain|No profiles|No signing|certificate|provisioning profile|requires a development team|ITMS-|Failed|ERROR" "$2" | grep -v "^\s*$" | sort -u | head -20 | while IFS= read -r line; do echo "::error::${line:0:400}"; done ; } || true
             tail -15 "$2" | while IFS= read -r line; do echo "::warning::${line:0:400}"; done
             exit 65
           }
